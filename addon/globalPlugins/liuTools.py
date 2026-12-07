@@ -28,6 +28,7 @@ import api
 import displayModel
 import globalPluginHandler
 import globalVars
+import inputCore
 import speech
 import textInfos
 import ui
@@ -87,7 +88,7 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.0.1"
+ADDON_VERSION = "1.2"
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
 #: 五档盘口（1.1 新增，读十档价格与挂单数量）、区域9（无默认，
@@ -121,6 +122,21 @@ REGION_TO_SLOT = {
 	"quote5": "8",
 	"slot9": "9",
 }
+#: 小键盘数字键 1..9 的硬件扫描码（PS/2 Set 1；NumLock 开关只改
+#: vkCode、不改扫描码，故按扫描码跟踪按下/松开才可靠）
+REGION_SCANCODE = {
+	"1": 0x4F,
+	"2": 0x50,
+	"3": 0x51,
+	"4": 0x4B,
+	"5": 0x4C,
+	"6": 0x4D,
+	"7": 0x47,
+	"8": 0x48,
+	"9": 0x49,
+}
+#: 扫描码 -> 槽位号（供原始按键回调反查）
+SCANCODE_TO_SLOT = {v: k for k, v in REGION_SCANCODE.items()}
 #: 槽位号 -> 区域显示名（删除提示与朗读用）
 SLOT_LABELS = {
 	"1": "顶部数据",
@@ -307,6 +323,35 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 忽略；_dotSlot 是上次触发的槽位、_dotLastInvoke 是其时刻
 		self._dotSlot = None
 		self._dotLastInvoke = 0.0
+		# 区域键连发抑制（1.0.4 起，改按“按键松开”判断）：
+		# 1.0.2 的 0.35 秒窗口对区域键先天无效——每次区域读执行要
+		# 0.5–3.5 秒，按住时两次执行开头相隔数秒，永远落不进窗口
+		# （监视槽键能用同款只因其执行是瞬时的；NVDA 自身的
+		# getLastScriptRepeatCount 同样按执行开始时间算、默认 500
+		# 毫秒窗口，对慢速脚本一样失明——2026-12-07 核查 NVDA
+		# master inputCore.py/keyboardHandler.py 确认；同日用户按住
+		# 实测：主图 10 秒内连读 7 次，0.35 秒窗口确已失效）。
+		# 新做法：注册 inputCore.decide_handleRawKey，在 NVDA 处理
+		# 之前看到每一次原始按下/松开，按小键盘扫描码记“本次按键
+		# 是何时开始的”(_rgKeyPressStart)；一次调用只当“本次按键开始
+		# 于上次已接受执行的开始之后”才算新按键，否则是同一按键的
+		# 按住连发或排队尾巴，直接忽略。_rgKeyLast/_rgKeyLastEnd/
+		# _rgBusy 是 1.0.5 的第二道防线（执行后窗口，1.0.6 放宽
+		# 到 1.0 秒），见 _readChartRegion；1.0.4 的 0.35 秒退路
+		# 已由它取代。
+		self._rgKeyLast = None
+		self._rgKeyLastEnd = 0.0
+		self._rgBusy = {}
+		self._rgKeyPressStart = {}
+		self._rgDownNow = set()
+		self._rgLastAccept = {}
+		self._rgRawOK = False
+		try:
+			inputCore.decide_handleRawKey.register(self._onRawKey)
+			self._rgRawOK = True
+			log.info("liuTools: decide_handleRawKey 已注册，区域键抑制用按键跟踪")
+		except Exception:
+			log.info("liuTools: decide_handleRawKey 不可用，区域键抑制改用执行后窗口")
 		# 监视综述键（Shift+Win+小键盘加号）按键流状态：单击排定
 		# 120 毫秒后朗读综述；按住满 600 毫秒判长按、停全部监视
 		# （蜂鸣确认、松开后补播报），判定只认同一键的连发流
@@ -357,6 +402,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._mode:
 			self._unbindModeGestures()
 			self._mode = False
+		if getattr(self, "_rgRawOK", False):
+			try:
+				inputCore.decide_handleRawKey.unregister(self._onRawKey)
+			except Exception:
+				pass
 		super().terminate()
 
 	# ------------------------------------------------------------------
@@ -433,6 +483,30 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if span <= 0:
 			return 1.0
 		return min(2.5, max(0.7, span / 950.0))
+
+	@staticmethod
+	def _assignRowToCols(row, centers):
+		"""把一行的格子按表头各列中心归列，返回 {列号: 格}。
+
+		每格归到最近的表头中心；同列已有格时，无论横坐标差
+		多远都并进去（文字以空格连接，横坐标取均值），不丢字。
+		底部指数栏超出表头最右列，尾部块（“总成交”的金额、
+		站点名）与已并格的横坐标差常超 100，旧规则（只并 ≤100
+		的块）会把金额丢掉（2026-12-07 自选股实测：末格只到
+		“总成交”，11574亿读不到）。同一行里两块落到同一列，
+		本就是同一格的内容（或其续块），并入不会串列。
+		"""
+		ncols = len(centers)
+		cols = {}
+		for c in row:
+			ci = min(range(ncols), key=lambda i: abs(centers[i] - c.x))
+			if ci in cols:
+				prev = cols[ci]
+				prev.text = prev.text + " " + c.text
+				prev.x = (prev.x + c.x) // 2
+				continue
+			cols[ci] = c
+		return cols
 
 	def _clusterChartCellGroups(self, grid):
 		"""把一次抓取的格子按纵坐标聚成视觉行，返回每行的格子列表。
@@ -712,6 +786,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 面板的补读；标题行必过结构性判定、底部条行必不过，
 		# 剔除不会误伤标题。
 		area = [ln for ln in area if not self._isBottomStrip(ln)]
+		# 盘口行不属于任何指标面板，直接剔除（与底部条同款）：
+		# 五档盘口另有小键盘8 专读，面板只读指标。盘口顶行在
+		# 左边缘（1.0.6 教训），只靠左边缘过滤拦不住，须按内
+		# 容剔除；其余盘口行在右侧，标题判定与 pre 补读本就排
+		# 除，这里一并清掉、免得漏网。
+		area = [ln for ln in area if not self._isOrderBookLine(ln[2])]
 		titleIdx = self._eligibleTitleIdx(area, scale)
 		if not titleIdx:
 			return []
@@ -733,11 +813,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				panes.insert(1, extra)
 		# 数据行与第一个标题行之间的行（如主图状态行）归主图
 		# 面板补读，不改变面板计数（0.1.24 回传版的问题意识）；
-		# 纯刻度行（如主图右侧坐标轴数字）在切分阶段就剔除
+		# 纯刻度行（如主图右侧坐标轴数字）在切分阶段就剔除。
+		# 补读只取贴近左边缘的行（与标题行判定同款，排除右侧
+		# 盘口区的行）：富抓取时盘口行（卖一–卖五/买一–买五、
+		# 委比、现价等）夹在数据行与第一标题行之间，若一并补
+		# 进主图，主图键会读成盘口（2026-12-07 振石股份实测：
+		# 主图面板首行变成“14.81，委比…”）。
+		leftEdge = min((ln[3] for ln in area), default=0)
 		pre = [
 			ln
 			for ln in area[: titleIdx[0]]
 			if not self._isNumericOnlyLine(ln[2])
+			and ln[3] - leftEdge <= 200 * scale
 		]
 		if pre:
 			panes[0] = pre + panes[0]
@@ -748,6 +835,31 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"""页面底部条：指数栏（含“总成交”）或分类栏（以“扩展”起头）。"""
 		_y, concat, speak, _x = line
 		return "总成交" in concat or speak.startswith("扩展")
+
+	@staticmethod
+	def _isOrderBookLine(speak):
+		"""盘口行：委比/委差与卖一–卖五/买一–买五，只属于右侧盘口区，
+		绝不属于任何指标面板。注意盘口顶行（“36.52，36.52，委比，…
+		”，横坐标约 56）在左边缘，1.0.6 的左边缘过滤拦不住它，
+		须按内容剔除（2026-12-07 通策医疗 1.0.6 日志：主图面板首
+		行仍是“36.52，36.52，委比，12.50%，委差”）。"""
+		return any(
+			k in speak
+			for k in (
+				"委比",
+				"委差",
+				"卖一",
+				"卖二",
+				"卖三",
+				"卖四",
+				"卖五",
+				"买一",
+				"买二",
+				"买三",
+				"买四",
+				"买五",
+			)
+		)
 
 	def _regionPresent(self, lines, region):
 		if region in PANE_LABELS:
@@ -967,7 +1079,126 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				time.sleep(0.6)
 		return best[1] if best is not None else None
 
+	def _onRawKey(self, vkCode, scanCode, extended, pressed, injected):
+		# 原始按键回调（inputCore.decide_handleRawKey，钩子线程）：
+		# 只跟踪九个小键盘数字键，按扫描码记“本次按键是何时开始
+		# 的”。按下时若键此前是松开的，就是本次按键的开始（不是
+		# 连发）；按住期间的自动重复按下不再更新开始时刻；松开时
+		# 只清按下标记。只做字典/集合操作，不记日志、不发语音、
+		# 不碰 UI；恒返回 True，绝不拦截任何按键。
+		slot = SCANCODE_TO_SLOT.get(scanCode)
+		if slot is None:
+			return True
+		now = time.time()
+		# 诊断（1.0.7）：只记原始事件（扫描码/按下或松开/时刻），
+		# 供主线程在疑似连发被接受时写进日志，看钩子到底收到了
+		# 什么（按住期间有没有松开事件、扫描码是否漂移）。只做
+		# 列表操作、不记日志、不碰 UI，留最近 20 条。
+		ev = getattr(self, "_rgRawEvents", None)
+		if ev is None:
+			ev = self._rgRawEvents = []
+		ev.append((scanCode, pressed, now))
+		del ev[:-20]
+		if pressed:
+			if scanCode not in self._rgDownNow:
+				self._rgKeyPressStart[slot] = now
+				self._rgDownNow.add(scanCode)
+			elif now - self._rgKeyPressStart.get(slot, now) > 60.0:
+				# 保险：一次按键不可能按住 60 秒以上；若跟踪状态卡住
+				# （漏了松开事件），把这次按下当作新按键的开始，防
+				# 区域键永久失灵。代价是超长按住 60 秒后多读一次。
+				self._rgKeyPressStart[slot] = now
+		else:
+			self._rgDownNow.discard(scanCode)
+		return True
+
 	def _readChartRegion(self, region, label):
+		# 连发抑制（1.0.7）：两道防线，任一判重复即忽略。
+		# A（按键跟踪，1.0.4）：本次按键开始于上次已接受执行的开始
+		# 之后才是新按键；否则是同一按键的按住连发或排队尾巴。
+		# B（执行后窗口，1.0.5，1.0.6 放宽到 1.0 秒，1.0.7 放宽
+		# 到 2.0 秒）：执行中或执行完 2.0 秒内同一键再触发也忽略，
+		# 且每次忽略都把窗口后延——按住期间窗口永不过期，松开
+		# 2.0 秒后新按即恢复。B 不依赖原始按键回调，是 A 在真机
+		# 上失效时的兜底（2026-12-07：1.0.4 按住实测仍连读 12 次，
+		# 1.0.5 仍连读，原始回调疑似未收到键；另每次重复执行都
+		# 会打断正在朗读的语音、从头重读，所以按住时只听到开头）。
+		# 1.0.7 另加诊断：钩子只记原始事件、主线程在疑似连发被
+		# 接受时写进日志，下一份日志可看清漏网原因。
+		now = time.time()
+		# --- A：按键跟踪 ---
+		if self._rgRawOK:
+			slot = REGION_TO_SLOT.get(region)
+			if slot is not None:
+				pressStart = self._rgKeyPressStart.get(slot)
+				lastAccept = self._rgLastAccept.get(region)
+				if pressStart is None and not getattr(
+					self, "_rgNoStartLogged", False
+				):
+					# 诊断（1.0.6，主线程日志，钩子线程不记日志）：
+					# 回调已注册、按键已到脚本层，却没有任何按键开
+					# 始记录，说明原始回调没收到该键（未触发或扫描
+					# 码对不上），A 形同虚设、只能靠 B。只记一次。
+					self._rgNoStartLogged = True
+					log.info(
+						"liuTools: 区域键无按键开始记录"
+						"（原始回调未收到小键盘键），改用执行后窗口"
+					)
+				if (
+					pressStart is not None
+					and lastAccept is not None
+					and pressStart <= lastAccept
+				):
+					return
+				self._rgLastAccept[region] = now
+		# --- B：执行后窗口（兜底） ---
+		# 1.0.7：窗口由 1.0 秒放宽到 2.0 秒——1.0.6 按住实测仍连
+		# 读（开高低收 1.5 秒一读），重复触发的有效间隔约 1.0–
+		# 1.5 秒（键盘最慢重复约 0.5 秒＋队列/执行延迟），已贴
+		# 近 1.0 秒窗口的边界；2.0 秒盖过它。代价：读完 2.0 秒
+		# 内同键重按会被吞一次（用户点按间隔以秒计，极少碰到）。
+		prevLast = self._rgKeyLast
+		prevEnd = self._rgKeyLastEnd
+		if region == prevLast and (
+			self._rgBusy.get(region, False)
+			or now - prevEnd <= 2.0
+		):
+			self._rgKeyLastEnd = now
+			return
+		if prevLast == region and now - prevEnd < 3.0:
+			# 诊断（1.0.7，主线程日志）：同键在上次执行结束 3 秒
+			# 内又被接受执行，疑似按住连发漏网。把 A 的判定依据
+			# （本次按键开始、距上次接受多久）与钩子最近收到的
+			# 原始事件一并记下，下一份日志可看清漏网原因。
+			slot = REGION_TO_SLOT.get(region)
+			ps = self._rgKeyPressStart.get(slot) if slot else None
+			la = self._rgLastAccept.get(region)
+			ev = list(getattr(self, "_rgRawEvents", []) or [])[-8:]
+			raw = " ".join(
+				"%s:%s@-%.2f" % (hex(sc), "下" if pr else "松", now - t)
+				for sc, pr, t in ev
+			)
+			log.info(
+				"liuTools: 区域键疑似连发被接受 %s 间隔 %.2f 秒"
+				" 按键开始 -%.2f 秒 上次接受 -%.2f 秒 原始事件[%s]"
+				% (
+					region,
+					now - prevEnd,
+					(now - ps) if ps is not None else -1.0,
+					(now - la) if la is not None else -1.0,
+					raw,
+				)
+			)
+		self._rgKeyLast = region
+		self._rgKeyLastEnd = now
+		self._rgBusy[region] = True
+		try:
+			self._readChartRegionInner(region, label)
+		finally:
+			self._rgBusy[region] = False
+			self._rgKeyLastEnd = time.time()
+
+	def _readChartRegionInner(self, region, label):
 		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
 		try:
 			slot = REGION_TO_SLOT.get(region)
@@ -1937,23 +2168,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if header is not None:
 			centers = [c.x for c in header]
 			ncols = len(centers)
-
-			def colOf(x):
-				return min(range(ncols), key=lambda i: abs(centers[i] - x))
-
-			rows = []
-			for row in rowsList:
-				cols = {}
-				for c in row:
-					ci = colOf(c.x)
-					if ci in cols and abs(c.x - cols[ci].x) <= 100:
-						prevCell = cols[ci]
-						prevCell.text = prevCell.text + " " + c.text
-						prevCell.x = (prevCell.x + c.x) // 2
-						continue
-					if ci not in cols:
-						cols[ci] = c
-				rows.append(cols)
+			rows = [
+				self._assignRowToCols(row, centers) for row in rowsList
+			]
 			return _Grid(rows, nameCol, ncols, anchored=True, headerRowIdx=headerIdx)
 		ncols = max(len(r) for r in rowsList)
 		rows = [{i: c for i, c in enumerate(row)} for row in rowsList]
