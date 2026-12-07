@@ -88,7 +88,7 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.2"
+ADDON_VERSION = "1.3"
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
 #: 五档盘口（1.1 新增，读十档价格与挂单数量）、区域9（无默认，
@@ -225,7 +225,7 @@ def _guard(func):
 			except Exception:
 				log.error("liuTools: 按键透传失败 %s" % func.__name__, exc_info=True)
 			return
-		log.info(
+		log.debug(
 			"liuTools: 按键 %s 手势=%s 当前[%d,%d]"
 			% (
 				func.__name__.replace("script_", ""),
@@ -1246,7 +1246,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if not lines:
 				ui.message("没有读到分析图文字")
 				return
-			log.info(
+			log.debug(
 				"liuTools: 分析图视觉行 %d 条：%s"
 				% (
 					len(lines),
@@ -1262,7 +1262,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				if idx >= len(panes):
 					ui.message("没读到%s" % label)
 					return
-				log.info(
+				log.debug(
 					"liuTools: 分析图面板[%s] 共识别 %d 个面板：%s"
 					% (
 						label,
@@ -1277,7 +1277,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if not selected:
 				ui.message("没读到%s" % label)
 				return
-			log.info(
+			log.debug(
 				"liuTools: 分析图区域[%s] 读到 %d 行：%s"
 				% (label, len(selected), " | ".join(s[:24] for s in selected))
 			)
@@ -1423,7 +1423,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			grid = self._captureGridSafe()
 			if grid is not None:
 				found = self._quote5Quantities(grid)
-				log.info(
+				log.debug(
 					"liuTools: 五档盘口第 %d 次抓到 %d 档"
 					% (attempt + 1, len(found))
 				)
@@ -1486,7 +1486,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			ui.message("自定义区域没有读到文字")
 			return
 		selected = best[1]
-		log.info(
+		log.debug(
 			"liuTools: 自定义区域[小键盘%s %s] 读到 %d 行：%s"
 			% (
 				slot,
@@ -1495,12 +1495,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				" | ".join(s[:24] for _y, s in selected),
 			)
 		)
-		parts = []
-		for _y, s in selected:
-			parsed = self._parseChartItems(s)
-			parts.append(self._formatChartItems(parsed) if parsed else s)
+		# 自定义区域只朗读框内实际抓到的原文，不添加标题或指标名，
+		# 也不按固定指标格式重组，适配不同用户的模板与电脑。
+		speechText = "；".join(text for _y, text in selected)
 		_cancelSpeechSafe()
-		ui.message("；".join(parts))
+		ui.message(speechText)
 
 	def _markCurrentLineBox(self):
 		"""取当前格所在视觉行的包围框与朗读文本（画区域用）。
@@ -1890,7 +1889,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				for c in sorted(cells):
 					cell = cells[c]
 					parts.append("%r@(%d,%d)" % (cell.text, cell.x, cell.y))
-				log.info("liuTools: 网格第%d行 %s" % (r, " ".join(parts)))
+				log.debug("liuTools: 网格第%d行 %s" % (r, " ".join(parts)))
 		except Exception:
 			log.error("liuTools: 网格尾行转储失败", exc_info=True)
 
@@ -2069,7 +2068,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if grid is None:
 			log.info("liuTools: 本次抓取为空。%s" % getattr(self, "_lastStats", ""))
 		elif elapsed > 400:
-			log.info("liuTools: 本次抓取耗时 %dms。%s" % (elapsed, getattr(self, "_lastStats", "")))
+			log.debug("liuTools: 本次抓取耗时 %dms。%s" % (elapsed, getattr(self, "_lastStats", "")))
 		if grid is not None:
 			self._capScale = self._captureScale(
 				[c.y for row in grid.rows for c in row.values()]
@@ -2375,7 +2374,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._lastPoint = (cell.x, cell.y)
 			self._colX = cell.x
 			if cell.text:
-				log.info("liuTools: 读[%d,%d]=%r" % (row, col, cell.text))
+				log.debug("liuTools: 读[%d,%d]=%r" % (row, col, cell.text))
 				if interrupt:
 					_cancelSpeechSafe()
 				ui.message(cell.text)
@@ -2402,7 +2401,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._lastPoint = (cell.x, cell.y)
 			self._colX = cell.x
 		if name:
-			log.info("liuTools: 读行名[%d]=%r" % (row, name))
+			log.debug("liuTools: 读行名[%d]=%r" % (row, name))
 			if interrupt:
 				_cancelSpeechSafe()
 			ui.message(name)
@@ -2562,7 +2561,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				cells[col] = pc
 				filled += 1
 		if filled:
-			log.info("liuTools: 本轮抓取补格 %d 个（沿用上一轮同位置的格）" % filled)
+			log.debug("liuTools: 本轮抓取补格 %d 个（沿用上一轮同位置的格）" % filled)
 
 	# ------------------------------------------------------------------
 	# 行移动（0.1.28 起去掉滚屏：用户实测滚屏没用且干扰操作——
@@ -2665,7 +2664,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if grid is None:
 			return
 		cells, i = self._currentIndexByX(grid, self._row)
-		log.info(
+		log.debug(
 			"liuTools: gridPrevCell诊断 本行%d格 当前下标=%d 当前格=%r 左邻=%r"
 			% (
 				len(cells),
@@ -2692,7 +2691,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if grid is None:
 			return
 		cells, i = self._currentIndexByX(grid, self._row)
-		log.info(
+		log.debug(
 			"liuTools: gridNextCell诊断 本行%d格 当前下标=%d 当前格=%r 右邻=%r"
 			% (
 				len(cells),
@@ -3048,4 +3047,3 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			)
 		ui.message("监视 %d，%s，%s" % (slot, name, cell.text))
 		self._ensureWatchLoop()
-
