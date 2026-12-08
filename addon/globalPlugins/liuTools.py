@@ -29,6 +29,7 @@ import displayModel
 import globalPluginHandler
 import globalVars
 import inputCore
+import queueHandler
 import speech
 import textInfos
 import ui
@@ -88,7 +89,7 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.3"
+ADDON_VERSION = "1.5"
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
 #: 五档盘口（1.1 新增，读十档价格与挂单数量）、区域9（无默认，
@@ -137,6 +138,22 @@ REGION_SCANCODE = {
 }
 #: 扫描码 -> 槽位号（供原始按键回调反查）
 SCANCODE_TO_SLOT = {v: k for k, v in REGION_SCANCODE.items()}
+#: 键盘精灵（1.4）：浏览模式开时观察的主键盘虚拟键码。
+#: 输入键（字母/数字/退格）触发弹窗检查；上下光标移动选中项
+#: （用户按的真光标键，插件只观察跟读，绝不模拟）；回车/Esc
+#: 关闭弹窗。主键盘数字 0x30..0x39 与小键盘数字 vkCode 不同，
+#: 不会与行列浏览的小键盘键冲突。
+WIZ_INPUT_VKS = (
+	frozenset(range(0x41, 0x5B))
+	| frozenset(range(0x30, 0x3A))
+	| frozenset(range(0x60, 0x6A))  # 小键盘数字 0..9
+	| {0x08, 0x6E}  # 退格、小键盘点
+)
+WIZ_NAV_VKS = frozenset({0x26, 0x28})  # 上、下光标
+WIZ_CLOSE_VKS = frozenset({0x0D, 0x1B})  # 回车、Esc
+WIZ_KEYS = WIZ_INPUT_VKS | WIZ_NAV_VKS | WIZ_CLOSE_VKS
+#: 输入停顿多久后检查弹窗（毫秒）：打字连发只查最后一次
+WIZ_DEBOUNCE_MS = 200
 #: 槽位号 -> 区域显示名（删除提示与朗读用）
 SLOT_LABELS = {
 	"1": "顶部数据",
@@ -388,9 +405,30 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 该键的自定义区域）；通达信辅助 1.0 起进入方式改为长按
 		# 区域加号键，原 NVDA+Shift+Q 取消（用户定案）
 		self._deleteMode = False
+		# 键盘精灵（1.4，用户 2026-12-08 定）：浏览模式开时，
+		# 打字弹出键盘精灵就报“第一项，共N项”，上下光标移动
+		# 选中项时跟读；默认选中第一项。插件只观察按键与抓取
+		# 弹窗文字朗读，不模拟光标、不操作窗口（守 2026-11-29
+		# 红线）。_wizItems 是上次抓到的列表，_wizIndex 是选中
+		# 序号。1.4.5 起光标跟读改直读高亮行（选中行背景深蓝
+		# RGB(32,32,128)、白字，格式字段可识别），不再靠序号
+		# 推算——列表顺序会翻转，推算曾脱节（插件报太辰光、
+		# 回车实际开天臣医疗，2026-12-08 真机日志）。
+		self._wizItems = []
+		self._wizIndex = 0
+		self._wizActive = False
+		self._wizLater = None
+		self._wizMoveLater = None
 
 	def terminate(self):
-		for attr in ("_ovPending", "_ovHoldLater", "_rgPending", "_rgHoldLater"):
+		for attr in (
+			"_ovPending",
+			"_ovHoldLater",
+			"_rgPending",
+			"_rgHoldLater",
+			"_wizLater",
+			"_wizMoveLater",
+		):
 			later = getattr(self, attr, None)
 			if later is not None:
 				try:
@@ -428,6 +466,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._markStart = None
 			self._pendingRegion = None
 			self._deleteMode = False
+			self._wizClear()
 			log.info("liuTools: 模式关")
 			_cancelSpeechSafe()
 			ui.message("行列浏览关")
@@ -1087,30 +1126,564 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 只清按下标记。只做字典/集合操作，不记日志、不发语音、
 		# 不碰 UI；恒返回 True，绝不拦截任何按键。
 		slot = SCANCODE_TO_SLOT.get(scanCode)
-		if slot is None:
-			return True
-		now = time.time()
-		# 诊断（1.0.7）：只记原始事件（扫描码/按下或松开/时刻），
-		# 供主线程在疑似连发被接受时写进日志，看钩子到底收到了
-		# 什么（按住期间有没有松开事件、扫描码是否漂移）。只做
-		# 列表操作、不记日志、不碰 UI，留最近 20 条。
-		ev = getattr(self, "_rgRawEvents", None)
-		if ev is None:
-			ev = self._rgRawEvents = []
-		ev.append((scanCode, pressed, now))
-		del ev[:-20]
-		if pressed:
-			if scanCode not in self._rgDownNow:
-				self._rgKeyPressStart[slot] = now
-				self._rgDownNow.add(scanCode)
-			elif now - self._rgKeyPressStart.get(slot, now) > 60.0:
-				# 保险：一次按键不可能按住 60 秒以上；若跟踪状态卡住
-				# （漏了松开事件），把这次按下当作新按键的开始，防
-				# 区域键永久失灵。代价是超长按住 60 秒后多读一次。
-				self._rgKeyPressStart[slot] = now
-		else:
-			self._rgDownNow.discard(scanCode)
+		if slot is not None:
+			now = time.time()
+			# 诊断（1.0.7）：只记原始事件（扫描码/按下或松开/时刻），
+			# 供主线程在疑似连发被接受时写进日志，看钩子到底收到了
+			# 什么（按住期间有没有松开事件、扫描码是否漂移）。只做
+			# 列表操作、不记日志、不碰 UI，留最近 20 条。
+			ev = getattr(self, "_rgRawEvents", None)
+			if ev is None:
+				ev = self._rgRawEvents = []
+			ev.append((scanCode, pressed, now))
+			del ev[:-20]
+			if pressed:
+				if scanCode not in self._rgDownNow:
+					self._rgKeyPressStart[slot] = now
+					self._rgDownNow.add(scanCode)
+				elif now - self._rgKeyPressStart.get(slot, now) > 60.0:
+					# 保险：一次按键不可能按住 60 秒以上；若跟踪状态卡住
+					# （漏了松开事件），把这次按下当作新按键的开始，防
+					# 区域键永久失灵。代价是超长按住 60 秒后多读一次。
+					self._rgKeyPressStart[slot] = now
+			else:
+				self._rgDownNow.discard(scanCode)
+		# 键盘精灵（1.4）：浏览模式开时观察打字与上下光标，
+		# 投递到主线程处理；钩子线程只做集合判断与投递。
+		# 上下光标须带 extended 标记（主键盘光标键），免得把
+		# 小键盘 8/2（NumLock 关时 vkCode 同为 0x26/0x28）误认。
+		if pressed and not injected and getattr(self, "_mode", False):
+			if vkCode in WIZ_KEYS and (vkCode not in WIZ_NAV_VKS or extended):
+				try:
+					queueHandler.queueFunction(
+						queueHandler.eventQueue, self._wizOnKey, vkCode
+					)
+				except Exception:
+					pass
 		return True
+
+	# ------------------------------------------------------------------
+	# 键盘精灵（1.4）：浏览模式开时，打字弹出键盘精灵就报
+	# “第一项，共N项”，上下光标移动选中项时跟读。只观察按键
+	# 与抓取弹窗文字朗读，不模拟光标、不操作窗口。
+	# ------------------------------------------------------------------
+	def _wizOnKey(self, vkCode):
+		"""主线程：处理观察到的打字/光标/关闭键。"""
+		try:
+			log.debug(
+				"liuTools: 键盘精灵按键 vk=0x%02X 模式=%s" % (vkCode, self._mode)
+			)
+			if not self._mode:
+				return
+			if vkCode in WIZ_CLOSE_VKS:
+				if self._wizActive:
+					log.debug(
+						"liuTools: 键盘精灵关闭键（%s），清除状态"
+						% ("回车" if vkCode == 0x0D else "Esc")
+					)
+					if vkCode == 0x0D:
+						# 诊断：回车后前台变成什么（分析图还是
+						# 仍在列表），客观记录开图与否
+						wx.CallLater(600, self._wizLogForegroundAfterEnter)
+				self._wizClear()
+				return
+			if vkCode in WIZ_NAV_VKS:
+				log.debug(
+					"liuTools: 键盘精灵光标键 %s，active=%s 项数=%d"
+					% (
+						"下" if vkCode == 0x28 else "上",
+						self._wizActive,
+						len(self._wizItems),
+					)
+				)
+				if self._wizActive and self._wizItems:
+					self._wizMove(1 if vkCode == 0x28 else -1)
+				return
+			log.debug(
+				"liuTools: 键盘精灵输入键 vk=0x%02X 模式=%s" % (vkCode, self._mode)
+			)
+			# 输入键：防抖后检查弹窗（连打只查最后一次）
+			if self._wizLater is not None:
+				try:
+					self._wizLater.Stop()
+				except Exception:
+					pass
+				self._wizLater = None
+			self._wizLater = wx.CallLater(WIZ_DEBOUNCE_MS, self._wizCheck)
+		except Exception:
+			log.error("liuTools: 键盘精灵按键处理出错", exc_info=True)
+
+	def _wizCheck(self):
+		"""防抖到期：抓键盘精灵列表并播报第一项与总项数。"""
+		self._wizLater = None
+		try:
+			# 注意（2026-12-08 真机日志）：键盘精灵弹出后前台
+			# 窗口就是弹窗本身（name='Tdx' class=#32770 对话框，
+			# 焦点在 Edit 输入框），不再是通达信主框架，所以这里
+			# 不能用 _isTongdaxinForeground() 把关，否则检查被
+			# 静默拦下、永不朗读。是否真是键盘精灵由抓取判定。
+			if not self._mode:
+				return
+			start = time.time()
+			items, source, selIndex = self._captureWizardItems()
+			elapsed = int((time.time() - start) * 1000)
+			if not items:
+				log.debug(
+					"liuTools: 键盘精灵未抓到列表（耗时 %dms，来源 %s）"
+					% (elapsed, source)
+				)
+				if self._wizActive:
+					log.debug(
+						"liuTools: 键盘精灵未抓到（耗时 %dms），视为已关闭" % elapsed
+					)
+				self._wizClear()
+				return
+			self._wizItems = items
+			self._wizIndex = selIndex
+			self._wizActive = True
+			log.debug(
+				"liuTools: 键盘精灵 %d 项（来源 %s，耗时 %dms），选中第 %d 项 %s"
+				% (len(items), source, elapsed, selIndex + 1, items[selIndex])
+			)
+			_cancelSpeechSafe()
+			ui.message(
+				"%s，第%d项，共%d项" % (items[selIndex], selIndex + 1, len(items))
+			)
+		except Exception:
+			log.error("liuTools: 键盘精灵检查出错", exc_info=True)
+
+	def _wizMove(self, delta):
+		"""上下光标跟读：延时重抓弹窗，直读高亮选中行播报。
+
+		1.4.5 改直读（此前靠缓存列表+序号推算）：列表顺序会
+		翻转，推算曾与通达信真实选中脱节。延时 90 毫秒等
+		通达信移好高亮、也避开 NVDA 自身朗读；连按只抓播
+		最后停下的那一项。重抓失败时退回序号推算。
+		"""
+		try:
+			if not self._wizItems:
+				return
+			if self._wizMoveLater is not None:
+				try:
+					self._wizMoveLater.Stop()
+				except Exception:
+					pass
+				self._wizMoveLater = None
+			self._wizMoveLater = wx.CallLater(90, self._wizMoveCapture, delta)
+		except Exception:
+			log.error("liuTools: 键盘精灵跟读出错", exc_info=True)
+
+	def _wizMoveCapture(self, delta):
+		self._wizMoveLater = None
+		try:
+			if not self._mode or not self._wizActive:
+				log.debug("liuTools: 键盘精灵跟读跳过（模式或弹窗状态已变）")
+				return
+			try:
+				items, _source, selIndex = self._captureWizardItems()
+			except Exception:
+				log.error("liuTools: 键盘精灵跟读重抓异常", exc_info=True)
+				items, selIndex = None, 0
+			if items:
+				self._wizItems = items
+				self._wizIndex = selIndex
+			else:
+				# 重抓失败：退回缓存列表序号推算
+				n = len(self._wizItems)
+				if not n:
+					return
+				idx = self._wizIndex + delta
+				self._wizIndex = max(0, min(idx, n - 1))
+				items = self._wizItems
+				selIndex = self._wizIndex
+				log.debug("liuTools: 键盘精灵跟读重抓失败，退回序号推算")
+			log.debug(
+				"liuTools: 键盘精灵选中第 %d/%d 项 %s"
+				% (selIndex + 1, len(items), items[selIndex])
+			)
+			_cancelSpeechSafe()
+			ui.message(
+				"%s，第%d项，共%d项" % (items[selIndex], selIndex + 1, len(items))
+			)
+		except Exception:
+			log.error("liuTools: 键盘精灵跟读抓取出错", exc_info=True)
+
+	def _wizLogForegroundAfterEnter(self):
+		try:
+			fg = api.getForegroundObject()
+			log.debug(
+				"liuTools: 键盘精灵回车后前台 name=%r class=%s"
+				% (
+					getattr(fg, "name", None),
+					getattr(fg, "windowClassName", None),
+				)
+			)
+		except Exception:
+			log.error("liuTools: 回车后前台记录出错", exc_info=True)
+
+	def _wizClear(self):
+		for attr in ("_wizLater", "_wizMoveLater"):
+			later = getattr(self, attr, None)
+			if later is not None:
+				try:
+					later.Stop()
+				except Exception:
+					pass
+				setattr(self, attr, None)
+		self._wizActive = False
+		self._wizItems = []
+		self._wizIndex = 0
+
+	def _captureWizardItems(self):
+		"""找键盘精灵弹窗文字并解析列表。返回 (items, 来源) 或 (None, "")。
+
+		真机实测（2026-12-08）：弹窗弹出后前台就是弹窗本身
+		（name='Tdx' class=#32770 对话框，焦点 Edit 输入框），
+		其显示模型文字即列表（15 项时 163 字 17 行）。故先认
+		弹窗对话框直抓，解析后用列表特征校验（防把别的通达信
+		对话框误认）；再以含“键盘精灵”的候选搜索兜底。诊断
+		日志记前台、候选与原文，抓不到时凭日志定位。
+		"""
+		fg = None
+		try:
+			fg = api.getForegroundObject()
+		except Exception:
+			pass
+		fgName = (getattr(fg, "name", "") or "") if fg is not None else ""
+		fgClass = (
+			str(getattr(fg, "windowClassName", "") or "") if fg is not None else ""
+		)
+		log.debug(
+			"liuTools: 键盘精灵检查，前台 name=%r class=%s" % (fgName, fgClass)
+		)
+		if fg is not None and fgName == "Tdx" and fgClass == "#32770":
+			try:
+				ti = displayModel.DisplayModelTextInfo(
+					fg, textInfos.POSITION_ALL
+				)
+				text = ti.text
+			except Exception:
+				log.error("liuTools: 键盘精灵弹窗直抓出错", exc_info=True)
+				ti = None
+				text = ""
+			if ti is not None and text:
+				log.debug(
+					"liuTools: 键盘精灵原文（来源 弹窗直抓，%d字）%r"
+					% (len(text), text[:600])
+				)
+				items, selIndex = self._wizardItemsFromTextInfo(ti, text)
+				if items and self._looksLikeWizardItems(items):
+					return items, "弹窗直抓", selIndex
+				log.debug(
+					"liuTools: 弹窗直抓解析 %d 项但特征校验不过，不播报"
+					% len(items)
+				)
+		# 标题查找（便宜）先行：分析图界面弹窗弹出后前台
+		# 可能仍是主框架、直抓认不到，此时靠标题找弹窗；
+		# 找不到弹窗就直接返回，不做候选枚举——行列浏览
+		# 按小键盘数字也会触发检查，枚举全窗口曾在分析图
+		# 界面卡住 NVDA 约 2.7 秒（2026-12-08 真机日志）。
+		wizHwnd = None
+		try:
+			_user32.FindWindowW.restype = wintypes.HWND
+			hwnd = _user32.FindWindowW(None, "通达信键盘精灵")
+			if hwnd and _user32.IsWindowVisible(hwnd):
+				wizHwnd = hwnd
+		except Exception:
+			pass
+		if wizHwnd is not None:
+			try:
+				from NVDAObjects.window import Window
+
+				ti = Window(windowHandle=wizHwnd).makeTextInfo(
+					textInfos.POSITION_ALL
+				)
+				text = ti.text
+				if text:
+					log.debug(
+						"liuTools: 键盘精灵原文（来源 标题查找，%d字）%r"
+						% (len(text), text[:600])
+					)
+					items, selIndex = self._wizardItemsFromTextInfo(ti, text)
+					if items and self._looksLikeWizardItems(items):
+						return items, "标题查找", selIndex
+					log.debug(
+						"liuTools: 标题查找解析 %d 项但特征校验不过"
+						% len(items)
+					)
+			except Exception:
+				log.error("liuTools: 键盘精灵标题查找抓取出错", exc_info=True)
+		else:
+			log.debug("liuTools: 键盘精灵窗口不存在，跳过候选枚举")
+			return None, "", 0
+		found = []  # (文字长度, 来源, textInfo, 文字)
+		checked = []
+
+		def consider(label, ti):
+			try:
+				text = ti.text
+			except Exception:
+				checked.append("%s:取文字异常" % label)
+				return
+			n = len(text) if text else 0
+			checked.append("%s:%d字" % (label, n))
+			if text and "键盘精灵" in text:
+				found.append((n, label, ti, text))
+
+		try:
+			for label, ti in self._textInfoCandidates():
+				consider(label, ti)
+		except Exception:
+			log.error("liuTools: 键盘精灵候选枚举出错", exc_info=True)
+		try:
+			fg = api.getForegroundObject()
+			if fg is not None:
+				for label, obj in self._childWindowCandidates(fg):
+					try:
+						consider(
+							label,
+							obj.makeTextInfo(textInfos.POSITION_ALL),
+						)
+					except Exception:
+						checked.append("%s:取文字异常" % label)
+		except Exception:
+			log.error("liuTools: 键盘精灵子窗口枚举出错", exc_info=True)
+		try:
+			_user32.FindWindowW.restype = wintypes.HWND
+			hwnd = _user32.FindWindowW(None, "通达信键盘精灵")
+			if hwnd and _user32.IsWindowVisible(hwnd):
+				from NVDAObjects.window import Window
+
+				consider(
+					"标题查找",
+					Window(windowHandle=hwnd).makeTextInfo(
+						textInfos.POSITION_ALL
+					),
+				)
+			else:
+				checked.append("标题查找:无")
+		except Exception:
+			checked.append("标题查找:异常")
+		if not found:
+			log.debug(
+				"liuTools: 键盘精灵未找到。候选 %s" % "；".join(checked)
+			)
+			return None, "", 0
+		found.sort(key=lambda t: t[0])
+		_n, source, ti, text = found[0]
+		log.debug(
+			"liuTools: 键盘精灵原文（来源 %s，%d字）%r"
+			% (source, len(text), text[:600])
+		)
+		items, selIndex = self._wizardItemsFromTextInfo(ti, text)
+		if not items or not self._looksLikeWizardItems(items):
+			log.debug(
+				"liuTools: 键盘精灵原文解析 %d 项，特征校验不过，不播报"
+				% len(items)
+			)
+			return None, "", 0
+		return items, source, selIndex
+
+	@staticmethod
+	def _looksLikeWizardItems(items):
+		"""列表特征校验：至少一项带市场/类型标记或括号内六位代码。
+
+		防把别的通达信对话框（同为 #32770）文字误认成键盘精灵
+		列表播报。股票项带深圳A股/上海A股/创业板/科创板等，
+		指数带深圳指数等，功能键/指标/板块各有标记。
+		"""
+		markers = (
+			"A股",
+			"B股",
+			"创业板",
+			"科创板",
+			"北交所",
+			"指数",
+			"功能键",
+			"指标",
+			"板块",
+			"基金",
+			"债券",
+			"期货",
+			"期权",
+			"发现",
+			"REITs",
+			"其它",
+			"主题",
+			"专家系统",
+			"主图类型",
+			"在资讯中搜索",
+			"问小达中问一下",
+		)
+		for item in items:
+			if any(m in item for m in markers):
+				return True
+			i = item.find("(")
+			if i >= 0 and item[i + 1 : i + 7].isdigit() and len(item[i + 1 : i + 7]) == 6:
+				return True
+		return False
+
+	def _wizardItemsFromTextInfo(self, ti, text):
+		"""弹窗 textInfo -> (列表项, 选中序号)。
+
+		真机实测（2026-12-08）：显示模型原文里输入回显与各
+		列表项首尾相连、无换行分隔。格式字段带 hwnd、baseline
+		与背景色：同一 baseline 的文字段是一行，选中行背景深蓝
+		RGB(32,32,128)、白字，未选行白底。按字段分行并直读
+		高亮行即真实选中项（列表顺序会翻转，序号推算会脱节）。
+		字段解析无结果时退回显示块纵坐标分行，选中按第一项。
+		"""
+		lines, selLine = self._wizardLinesFromFields(ti)
+		if not lines:
+			savedStats = getattr(self, "_lastStats", "")
+			savedRatio = getattr(self, "_lastChunkRatio", 1.0)
+			try:
+				rawRows = self._extractRawRows(ti, text)
+			except Exception:
+				log.error("liuTools: 键盘精灵分行出错", exc_info=True)
+				rawRows = None
+			finally:
+				self._lastStats = savedStats
+				self._lastChunkRatio = savedRatio
+			if not rawRows:
+				log.debug("liuTools: 键盘精灵分行无结果")
+				return [], 0
+			rows = [sorted(r, key=lambda c: c.x) for r in rawRows if r]
+			rows.sort(key=lambda r: sum(c.y for c in r) / len(r))
+			lines = []
+			for r in rows:
+				s = " ".join(c.text.strip() for c in r if c.text.strip())
+				s = " ".join(s.split())
+				if s:
+					lines.append(s)
+			selLine = None
+		log.debug(
+			"liuTools: 键盘精灵分行 %d 行 %r 高亮行 %r"
+			% (len(lines), lines[:20], selLine)
+		)
+		items = self._filterWizardLines(lines)
+		selIndex = 0
+		if selLine and selLine in items:
+			selIndex = items.index(selLine)
+		return items, selIndex
+
+	@staticmethod
+	def _wizardLinesFromFields(ti):
+		"""格式字段 -> (行文字列表, 高亮行文字或 None)。
+
+		文字段按 (hwnd, baseline) 分组，一组一行；组内任一段
+		背景非白色即选中高亮行。输入回显在独立 hwnd、黑字
+		白底，不会误认。解析异常返回 ([], None) 走兜底。
+		"""
+		try:
+			rows = []  # [key, [文字段], 是否高亮]
+			field = None
+			for seg in ti.getTextWithFields():
+				if not isinstance(seg, str):
+					field = getattr(seg, "field", None) or {}
+					continue
+				text = seg.strip()
+				if not text or field is None:
+					continue
+				key = (field.get("hwnd"), field.get("baseline"))
+				bg = field.get("background-color")
+				highlight = bg is not None and (
+					getattr(bg, "red", 255),
+					getattr(bg, "green", 255),
+					getattr(bg, "blue", 255),
+				) != (255, 255, 255)
+				if rows and rows[-1][0] == key:
+					rows[-1][1].append(text)
+					rows[-1][2] = rows[-1][2] or highlight
+				else:
+					rows.append([key, [text], highlight])
+		except Exception:
+			log.debug("liuTools: 键盘精灵格式字段解析失败，退回坐标分行")
+			return [], None
+		# 残留行过滤（2026-12-08 BHZY 实测）：列表变短后，
+		# 显示模型里留着上一轮列表的旧行文字（如 BHZY 只剩
+		# 博汇纸业一项，文字里却还有渤海轮渡，屏幕上并不
+		# 显示），计数因此多一项。真实列表行 baseline 等距
+		# 连续（约 19px），残留行在旧位置、与上一行间隔
+		# 明显更大；同 hwnd 内按 baseline 排序，间隔超过
+		# 中位行距 1.8 倍处截断，后面的行丢弃。
+		byHwnd = {}
+		for row in rows:
+			byHwnd.setdefault(row[0][0], []).append(row)
+		# 行距基准：多行列表时用本次中位行距并缓存；只剩
+		# 一两行时中位数不可信（BHZY 只剩两行、间隔本身就
+		# 是残留间隔），改用缓存行距（初值 19，真机实测）。
+		rowStep = getattr(GlobalPlugin, "_wizRowStep", 19)
+		kept = []
+		for hwndRows in byHwnd.values():
+			hwndRows.sort(key=lambda r: r[0][1] or 0)
+			steps = [
+				hwndRows[i + 1][0][1] - hwndRows[i][0][1]
+				for i in range(len(hwndRows) - 1)
+				if hwndRows[i + 1][0][1] and hwndRows[i][0][1]
+			]
+			steps = sorted(st for st in steps if st > 0)
+			if len(steps) >= 3:
+				rowStep = steps[len(steps) // 2]
+				GlobalPlugin._wizRowStep = rowStep
+			cut = len(hwndRows)
+			for i in range(len(hwndRows) - 1):
+				gap = (hwndRows[i + 1][0][1] or 0) - (hwndRows[i][0][1] or 0)
+				if gap > rowStep * 1.8:
+					cut = i + 1
+					break
+			kept.extend(hwndRows[:cut])
+		kept.sort(key=lambda r: r[0][1] or 0)
+		lines = []
+		selLine = None
+		for _key, parts, highlight in kept:
+			s = " ".join(" ".join(parts).split())
+			if not s:
+				continue
+			lines.append(s)
+			if highlight and selLine is None:
+				selLine = s
+		return lines, selLine
+
+	@staticmethod
+	def _filterWizardLines(lines):
+		"""分行结果 -> 列表项：去标题行、行头输入回显、相邻重复行。
+
+		行头可能是标题（如 Tdx）与输入回显（如 CCG、60）：
+		短、无汉字、纯字母数字，连去至多三行，后面须留有
+		真正的列表项。
+		"""
+		items = [s for s in lines if "键盘精灵" not in s]
+		dropped = 0
+		while len(items) > 1 and dropped < 3:
+			first = items[0]
+			hasCjk = any("\u4e00" <= ch <= "\u9fff" for ch in first)
+			if len(first) <= 10 and not hasCjk and first.isalnum():
+				items = items[1:]
+				dropped += 1
+			else:
+				break
+		# 原文末尾常重复一项（真机实测），且列表顺序会翻转使
+		# 重复项与原项不相邻（如中创、长春、中创），故全文
+		# 去重、保留首次出现。重复行与原行可能不完全相同
+		# （如一项带拼音前缀、一项不带：BHZY 只有博汇纸业
+		# 一项却报共2项，2026-12-08），故去重键去掉行首
+		# 拼音/代码前缀再比；同名同代码同市场不会是两项。
+		deduped = []
+		seen = set()
+		for s in items:
+			key = s
+			head, sep, rest = s.partition(" ")
+			if (
+				sep
+				and head.isalnum()
+				and any("\u4e00" <= ch <= "\u9fff" for ch in rest)
+			):
+				key = rest
+			if key not in seen:
+				seen.add(key)
+				deduped.append(s)
+		return deduped
 
 	def _readChartRegion(self, region, label):
 		# 连发抑制（1.0.7）：两道防线，任一判重复即忽略。
@@ -2522,7 +3095,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._relocate(grid)
 			return grid
 		self._poorStreak = getattr(self, "_poorStreak", 0) + 1
-		log.info(
+		log.debug(
 			"liuTools: 本次抓取贫乏（%d 字，沿用网格 %d 字），丢弃"
 			% (newLen, workLen)
 		)
