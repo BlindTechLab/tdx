@@ -22,6 +22,7 @@ from ctypes import wintypes
 import functools
 import json
 import os
+import re
 import time
 
 import api
@@ -89,7 +90,8 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.5"
+ADDON_VERSION = "1.6"
+_PAGE_CLASS_RE = re.compile(r"\[(.*?)[-\]]")
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
 #: 五档盘口（1.1 新增，读十档价格与挂单数量）、区域9（无默认，
@@ -594,7 +596,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		return lines
 
 	@staticmethod
-	def _lineBoxFromCells(cells, scale):
+	def _lineBoxFromCells(cells, scale, anchorX=None):
 		"""一行格子的包围框 (左, 上, 右, 下)，像素（自定义区域用）。
 
 		格子坐标是中心点：上下按行内字高中位数的一半展开；左
@@ -608,14 +610,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		top = min(c.y for c in cells) - halfH
 		bottom = max(c.y for c in cells) + halfH
 		xs = sorted(c.x for c in cells)
-		rightX = xs[-1]
 		gapLimit = 300 * scale
+		# 按横向断口切段，取锚点格所在段（2026-12-09）：
+		# 右侧统计栏行与左侧图表文字同高成一行时，旧法左沿
+		# 取整行最左，框横跨全屏，朗读把左侧副图标题（如
+		# RPS 参数行）一并读进来。锚点即画区域时光标所在格。
+		segments = [[xs[0]]]
 		for i in range(1, len(xs)):
 			if xs[i] - xs[i - 1] > gapLimit:
-				rightX = xs[i - 1]
-				break
+				segments.append([xs[i]])
+			else:
+				segments[-1].append(xs[i])
+		seg = segments[0]
+		if anchorX is not None:
+			for cand in segments:
+				if cand[0] - gapLimit <= anchorX <= cand[-1] + gapLimit:
+					seg = cand
+					break
 		padX = 60 * scale
-		return (xs[0] - padX, top, rightX + padX, bottom)
+		return (seg[0] - padX, top, seg[-1] + padX, bottom)
 
 	@staticmethod
 	def _boxToProps(box, winRect):
@@ -1247,7 +1260,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			)
 			_cancelSpeechSafe()
 			ui.message(
-				"%s，第%d项，共%d项" % (items[selIndex], selIndex + 1, len(items))
+				"%s，第%d项，共%d项%s"
+				% (
+					items[selIndex],
+					selIndex + 1,
+					len(items),
+					"以上" if len(items) >= 16 else "",
+				)
 			)
 		except Exception:
 			log.error("liuTools: 键盘精灵检查出错", exc_info=True)
@@ -1303,7 +1322,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			)
 			_cancelSpeechSafe()
 			ui.message(
-				"%s，第%d项，共%d项" % (items[selIndex], selIndex + 1, len(items))
+				"%s，第%d项，共%d项%s"
+				% (
+					items[selIndex],
+					selIndex + 1,
+					len(items),
+					"以上" if len(items) >= 16 else "",
+				)
 			)
 		except Exception:
 			log.error("liuTools: 键盘精灵跟读抓取出错", exc_info=True)
@@ -2038,7 +2063,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 18px、邻行中心距框底 8px）按“平均纵坐标落框内”拉
 		# 了进来（1.0 真机：给 MA 行画的区域读出了下面一行
 		# 行情数据），故纵向只留 ±2（1.0.1）。
-		box = (box[0] - 16, box[1] - 2, box[2] + 16, box[3] + 2)
+		scale = getattr(self, "_capScale", 1.0)
+		padX = 16 * scale
+		padY = max(2, int(2 * scale))
+		box = (box[0] - padX, box[1] - padY, box[2] + padX, box[3] + padY)
 		best = None
 		for attempt in range(4):
 			grid = self._captureGridSafe()
@@ -2109,9 +2137,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		scale = self._captureScale(
 			[c.y for row in grid.rows for c in row.values()]
 		)
-		box = self._lineBoxFromCells(target, scale)
+		box = self._lineBoxFromCells(target, scale, anchorX=cell.x)
 		speak = "，".join(
-			c.text for c in sorted(target, key=lambda c: c.x)
+			c.text
+			for c in sorted(target, key=lambda c: c.x)
+			if box[0] <= c.x <= box[2]
 		)
 		winRect = self._foregroundWindowRect()
 		try:
@@ -2820,11 +2850,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if idx < 0:
 				continue
 			foundCount += 1
-			pos = idx + len(chunk)
-			li = bisect.bisect_right(lineStarts, idx) - 1
+			# 保持 pos 单调不减，防止退回全文开头匹配后把后续块拖到前面行
+			if idx + len(chunk) > pos:
+				pos = idx + len(chunk)
+			stripped = chunk.strip()
+			lskip = len(chunk) - len(chunk.lstrip())
+			visIdx = idx + lskip
+			li = bisect.bisect_right(lineStarts, visIdx) - 1
 			if li < 0 or li >= len(lines):
 				continue
-			center = self._chunkCenter(ti, idx, len(chunk))
+			center = self._chunkCenter(ti, visIdx, len(stripped))
 			if center is None:
 				continue
 			centerCount += 1
@@ -3043,13 +3078,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._row = best
 		self._clampState(grid)
 		if self._colX is not None:
+			scaleX = getattr(self, "_capScale", 1.0)
 			cell = grid.cell(self._row, self._col)
-			if cell is None or abs(cell.x - self._colX) > 60:
+			if cell is None or abs(cell.x - self._colX) > 60 * scaleX:
 				rowCells = grid.rows[self._row]
 				if rowCells:
 					self._col = min(
 						rowCells, key=lambda c: abs(rowCells[c].x - self._colX)
 					)
+
+	@staticmethod
+	def _pageClass(name):
+		if not name:
+			return ""
+		m = _PAGE_CLASS_RE.search(name)
+		if m:
+			cls = m.group(1).strip()
+			if cls:
+				return cls
+		return name
 
 	def _pageKey(self):
 		try:
@@ -3074,8 +3121,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				return getattr(self, "_workGrid", None)
 			return None
 		if pageKey != getattr(self, "_gridPageKey", None):
+			oldPageKey = getattr(self, "_gridPageKey", None)
+			oldClass = self._pageClass(oldPageKey[1]) if oldPageKey else ""
+			newClass = self._pageClass(pageKey[1]) if pageKey else ""
 			self._adoptGrid(grid, pageKey)
-			self._relocate(grid)
+			if oldClass != newClass:
+				self._rowKey = ""
+				self._rowY = None
+				self._colX = None
+				self._clampState(grid)
+			else:
+				self._relocate(grid)
 			return grid
 		newLen = getattr(self, "_lastCaptureLen", 0)
 		workLen = getattr(self, "_workLen", 0)
@@ -3089,7 +3145,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 换页由上面的 pageKey 分支处理，故这里不再设连丢门。
 		# 门槛由 0.6 降到 0.5：两种丰富布局（约 738 字与
 		# 约 1260 字）互换时 738/1260≈0.59，不该被误丢。
-		if newLen >= 0.5 * workLen:
+		if newLen >= 0.85 * workLen:
 			self._fillHoles(grid, getattr(self, "_workGrid", None))
 			self._adoptGrid(grid, pageKey)
 			self._relocate(grid)
@@ -3107,12 +3163,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		scale = self._captureScale(
 			[c.y for g in (grid, prev) for row in g.rows for c in row.values()]
 		)
-		prevByY = {}
+		prevByY = []
 		for i in range(len(prev.rows)):
 			cells = prev.rows[i]
 			if cells:
 				y = round(sum(c.y for c in cells.values()) / len(cells))
-				prevByY.setdefault(y, cells)
+				prevByY.append((y, cells))
 		filled = 0
 		for i in range(len(grid.rows)):
 			cells = grid.rows[i]
@@ -3120,7 +3176,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				continue
 			y = round(sum(c.y for c in cells.values()) / len(cells))
 			match = None
-			for py, pcells in prevByY.items():
+			for py, pcells in prevByY:
 				if abs(py - y) <= 6 * scale:
 					match = pcells
 					break
