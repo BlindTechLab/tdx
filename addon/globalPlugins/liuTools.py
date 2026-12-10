@@ -26,6 +26,7 @@ import re
 import time
 
 import api
+import config
 import displayModel
 import globalPluginHandler
 import globalVars
@@ -67,6 +68,7 @@ MODE_GESTURES = {
 	"kb:numpad5": "gridReadCell",
 	"kb:numpadDivide": "gridClick",
 	"kb:numpadMultiply": "gridRightClick",
+	"kb:numpadPlus": "gridToggleWholeRow",
 	"kb:windows+shift+numpad1": "toggleWatch",
 	"kb:windows+shift+numpad2": "toggleWatch",
 	"kb:windows+shift+numpad3": "toggleWatch",
@@ -90,7 +92,7 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.6"
+ADDON_VERSION = "1.7"
 _PAGE_CLASS_RE = re.compile(r"\[(.*?)[-\]]")
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
@@ -326,6 +328,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def __init__(self, *args, **kwargs):
 		super().__init__(*args, **kwargs)
 		log.info("liuTools %s 已加载" % ADDON_VERSION)
+		# 整行朗读开关（1.6.1，用户定）：2/8 换行默认朗读整行，
+		# 小键盘加号切换，状态存 NVDA 配置文件
+		try:
+			config.conf.spec["liuTools"] = {
+				"readWholeRow": "boolean(default=True)",
+				"regionSet": "string(default='stock')",
+			}
+			self._readWholeRow = bool(config.conf["liuTools"]["readWholeRow"])
+			self._regionSet = (
+				"index"
+				if config.conf["liuTools"]["regionSet"] == "index"
+				else "stock"
+			)
+		except Exception:
+			self._readWholeRow = True
+			self._regionSet = "stock"
 		self._mode = False
 		self._row = 0
 		self._col = 0
@@ -395,8 +413,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# 长按的语音先存着、松开后再播报：按住期间键盘连发会把
 		# 语音吞掉（与监视停全部的松开后补播报同一教训，1.0.1 起）
 		self._rgSpeechOnRelease = None
-		# 自定义区域（0.1.26）：已保存的槽位 -> 区域条目
-		self._customRegions = self._loadCustomRegions()
+		# 自定义区域双套（1.6.8，用户定）：股票套/指数套各
+		# 9 个槽位，Alt+小键盘加号循环切换
+		self._regionSets = self._loadCustomRegions()
 		# 画区域进行中：已设的起点（像素框＋窗口矩形＋摘要）
 		self._markStart = None
 		# 0.1.27 起选键改纯语音交互（0.1.26 的 wx 弹窗在真机上
@@ -1120,7 +1139,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 						best = (total, lines)
 						bestPanes = paneCount
 					if (
-						total >= 700
+						total >= 900
 						and prevPaneCount is not None
 						and paneCount == prevPaneCount
 						and self._regionPresent(lines, region)
@@ -1835,6 +1854,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			# 1.1 新增两个键的默认行为：小键盘8 直读五档盘口
 			# 数量；小键盘9 无默认区域，未绑定只播报提示
 			if region == "quote5":
+				# 指数套小键盘8默认读涨跌分布（区域9的框）
+				if getattr(self, "_regionSet", "stock") == "index":
+					if "9" in self._customRegions:
+						self._readCustomRegion("9", "涨跌分布")
+					else:
+						ui.message("指数区域9未绑定涨跌分布")
+					return
 				self._readQuote5()
 				return
 			if region == "slot9":
@@ -1904,38 +1930,77 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return None
 		return os.path.join(base, REGIONS_FILENAME)
 
+	@property
+	def _customRegions(self):
+		"""当前套（股票/指数）的自定义区域槽位表。"""
+		return self._regionSets[getattr(self, "_regionSet", "stock")]
+
+	@script(
+		description="循环切换股票区域与指数区域",
+		category=CATEGORY,
+		gestures=["kb:alt+numpadPlus"],
+	)
+	def script_toggleRegionSet(self, gesture):
+		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._regionSet = (
+			"index" if getattr(self, "_regionSet", "stock") == "stock" else "stock"
+		)
+		try:
+			config.conf["liuTools"]["regionSet"] = self._regionSet
+		except Exception:
+			pass
+		log.info(
+			"liuTools: 区域套切换为 %s，本套槽位=%s"
+			% (self._regionSet, sorted(self._customRegions))
+		)
+		ui.message("指数区域" if self._regionSet == "index" else "股票区域")
+
 	def _loadCustomRegions(self):
+		sets = {"stock": {}, "index": {}}
 		path = self._regionsFilePath()
 		if not path or not os.path.isfile(path):
-			return {}
+			return sets
 		try:
 			with open(path, "r", encoding="utf-8") as f:
 				data = json.load(f)
-			out = {}
-			for slot, entry in (data.get("slots") or {}).items():
-				if slot not in SLOT_LABELS or not isinstance(entry, dict):
-					continue
-				box = entry.get("box")
-				if (
-					isinstance(box, list)
-					and len(box) == 4
-					and all(isinstance(v, (int, float)) for v in box)
-				):
-					out[slot] = {
-						"box": [float(v) for v in box],
-						"summary": str(entry.get("summary", "")),
-					}
-			return out
+
+			def parse(slots):
+				out = {}
+				for slot, entry in (slots or {}).items():
+					if slot not in SLOT_LABELS or not isinstance(entry, dict):
+						continue
+					box = entry.get("box")
+					if (
+						isinstance(box, list)
+						and len(box) == 4
+						and all(isinstance(v, (int, float)) for v in box)
+					):
+						out[slot] = {
+							"box": [float(v) for v in box],
+							"summary": str(entry.get("summary", "")),
+						}
+				return out
+
+			if isinstance(data.get("sets"), dict):
+				sets["stock"] = parse(data["sets"].get("stock"))
+				sets["index"] = parse(data["sets"].get("index"))
+			else:
+				# 旧版单套迁移：全归股票套；区域9 是用户在指数页
+				# 画的涨跌分布，复制一份到指数套
+				sets["stock"] = parse(data.get("slots"))
+				if "9" in sets["stock"]:
+					sets["index"]["9"] = dict(sets["stock"]["9"])
+			return sets
 		except Exception:
 			log.error("liuTools: 读取自定义区域文件失败", exc_info=True)
-			return {}
+			return sets
 
 	def _saveCustomRegions(self):
 		path = self._regionsFilePath()
 		if not path:
 			return False
 		try:
-			data = {"version": 1, "slots": self._customRegions}
+			data = {"version": 2, "sets": self._regionSets}
 			with open(path, "w", encoding="utf-8") as f:
 				json.dump(data, f, ensure_ascii=False)
 			return True
@@ -1991,6 +2056,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			leftEdge, rightEdge = 0, max(c.x for c in cells)
 		minX = leftEdge + (rightEdge - leftEdge) * 0.72
 		found = {}
+		# 合并格形态（1.6.5 真机实锤）：丰富态工作网格里一档
+		# 常合并成一格“卖五 43.78 169”，卖五前还可能带现价
+		# “30.85 卖五 30.89 38”；先按正则整格提取
+		for c in cells:
+			if c.x < minX:
+				continue
+			m = re.search(
+				r"(卖[一二三四五]|买[一二三四五])\s+(\d+\.\d+)\s+(\d+)",
+				c.text,
+			)
+			if m:
+				found[m.group(1)] = (m.group(2), m.group(3))
 		for rowCells in self._clusterChartCellGroups(grid):
 			rowCells = sorted(rowCells, key=lambda c: c.x)
 			for i, c in enumerate(rowCells):
@@ -2041,6 +2118,50 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					return
 			if attempt < 5:
 				time.sleep(0.6)
+		# 兜底（1.6.1，用户定）：重抓六次仍不齐时，用工作网格
+		# 里保留的丰富态盘口朗读（与 2/8 整行朗读同源），
+		# 挂单可能是几秒前的；同页才用，防串股
+		work = getattr(self, "_workGrid", None)
+		pageKey = self._pageKey()
+		log.info(
+			"liuTools: 五档盘口兜底检查 工作网格=%s 页匹配=%s"
+			% (
+				"%d行" % len(work.rows) if work is not None else "无",
+				pageKey == getattr(self, "_gridPageKey", None),
+			)
+		)
+		if (
+			work is not None
+			and pageKey is not None
+			and pageKey == getattr(self, "_gridPageKey", None)
+		):
+			found = self._quote5Quantities(work)
+			log.info("liuTools: 五档盘口兜底找到 %d 档" % len(found))
+			if not found:
+				hits = []
+				for rowCells in work.rows:
+					for c in rowCells.values():
+						if "买" in c.text or "卖" in c.text:
+							hits.append("%r@%d" % (c.text, c.x))
+				rect = self._foregroundWindowRect()
+				log.info(
+					"liuTools: 盘口标签诊断 窗口=%r 含买卖格=%s"
+					% (rect, "；".join(hits[:15]) or "无")
+				)
+			if len(found) >= len(QUOTE5_LEVELS):
+				sells = "，".join(
+					"%s %s %s手" % (lv, found[lv][0], found[lv][1])
+					for lv in QUOTE5_LEVELS[:5]
+				)
+				buys = "，".join(
+					"%s %s %s手" % (lv, found[lv][0], found[lv][1])
+					for lv in QUOTE5_LEVELS[5:]
+				)
+				speech = "%s；%s" % (sells, buys)
+				log.info("liuTools: 五档盘口（工作网格兜底） %s" % speech)
+				_cancelSpeechSafe()
+				ui.message(speech)
+				return
 		ui.message("没读到五档盘口")
 
 	def _readCustomRegion(self, slot, label):
@@ -2068,6 +2189,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		padY = max(2, int(2 * scale))
 		box = (box[0] - padX, box[1] - padY, box[2] + padX, box[3] + padY)
 		best = None
+		# 指数页抓取多在 784 字中等态、右侧涨跌分布不在内，
+		# 丰富态稀少（1.6.10 真机）：重试拉长到 10 次约 5 秒
 		for attempt in range(4):
 			grid = self._captureGridSafe()
 			if grid is not None:
@@ -2076,10 +2199,83 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				total = sum(len(s) for _y, s in selected)
 				if best is None or total > best[0]:
 					best = (total, selected)
-				if total >= 30:
+				if total >= 60:
 					break
 			if attempt < 3:
-				time.sleep(0.5)
+				time.sleep(0.3)
+		log.debug(
+			"liuTools: 自定义区域重试结束 套=%s 框=%r 最佳字数=%s"
+			% (self._regionSet, box, best[0] if best else None)
+		)
+		if best is None or best[0] < 30:
+			# 格级兜底（1.6.7）：聚类行平均纵坐标被同线远处格
+			# 拉偏时整行落框判定失败；直接取中心落框的格子
+			work = getattr(self, "_workGrid", None)
+			pageKey = self._pageKey()
+			if (
+				work is not None
+				and pageKey is not None
+				and pageKey == getattr(self, "_gridPageKey", None)
+			):
+				inside = sorted(
+					(
+						c
+						for row in work.rows
+						for c in row.values()
+						if c.text.strip()
+						and box[0] <= c.x <= box[2]
+						and box[1] <= c.y <= box[3]
+					),
+					key=lambda c: (c.y, c.x),
+				)
+				log.info(
+					"liuTools: 自定义区域格级兜底 框=%r 框内格=%s"
+					% (
+						box,
+						"；".join(
+							"%r@%d,%d" % (c.text, c.x, c.y) for c in inside[:12]
+						)
+						or "无",
+					)
+				)
+				if inside:
+					lines = {}
+					for c in inside:
+						lines.setdefault(round(c.y / (10 * scale)), []).append(c)
+					selected = [
+						(
+							round(
+								sum(c.y for c in cs) / len(cs)
+							),
+							"，".join(
+								c.text
+								for c in sorted(cs, key=lambda c: c.x)
+							),
+						)
+						for _k, cs in sorted(lines.items())
+					]
+					total = sum(len(s) for _y, s in selected)
+					if best is None or total > best[0]:
+						best = (total, selected)
+		if best is None or not best[1]:
+			# 兜底（1.6.6，用户定方案一同理）：连抓四次框内
+			# 无字时，用工作网格保留的丰富态取框内文字
+			work = getattr(self, "_workGrid", None)
+			pageKey = self._pageKey()
+			if (
+				work is not None
+				and pageKey is not None
+				and pageKey == getattr(self, "_gridPageKey", None)
+			):
+				selected = self._customLinesInBox(
+					self._clusterChartCellGroups(work), box
+				)
+				if selected:
+					best = (sum(len(s) for _y, s in selected), selected)
+					log.info(
+						"liuTools: 自定义区域[小键盘%s %s] 工作网格兜底读到 %d 行"
+						% (slot, label, len(selected))
+					)
 		if best is None or not best[1]:
 			log.info(
 				"liuTools: 自定义区域[小键盘%s %s] 没读到文字" % (slot, label)
@@ -2679,7 +2875,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			rc = len(grid.rows)
 			prev = getattr(self, "_lastRowCount", None)
 			if prev is not None and rc != prev:
-				log.info(
+				log.debug(
 					"liuTools: 行数变化 %d -> %d。%s"
 					% (prev, rc, getattr(self, "_lastStats", ""))
 				)
@@ -3009,10 +3205,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._lastPoint = (cell.x, cell.y)
 			self._colX = cell.x
 		if name:
-			log.debug("liuTools: 读行名[%d]=%r" % (row, name))
+			speak = name
+			if getattr(self, "_readWholeRow", True) and _rowCells:
+				parts = [
+					c.text.strip()
+					for c in sorted(_rowCells.values(), key=lambda c: c.x)
+					if c.text and c.text.strip()
+				]
+				if parts:
+					speak = "，".join(parts)
+			log.debug("liuTools: 读行名[%d]=%r" % (row, speak))
 			if interrupt:
 				_cancelSpeechSafe()
-			ui.message(name)
+			ui.message(speak)
 
 	@staticmethod
 	def _firstCol(grid, row):
@@ -3072,7 +3277,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if best is None:
 			best = self._rowIndexByY(grid)
 		if best is not None and best != self._row:
-			log.info(
+			log.debug(
 				"liuTools: 行锚定 %d -> %d（%r）" % (self._row, best, self._rowKey)
 			)
 			self._row = best
@@ -3198,6 +3403,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	# 与既定边界规则一致）
 	# ------------------------------------------------------------------
 	def _moveRow(self, direction, keepColumn):
+		# 指数页中等态网格缺副图指标参数行，区域键靠重试能读、
+		# 2/8 整行读不到（1.6.12 真机）：换行前等丰富态
 		grid = self._freshGrid()
 		if grid is None:
 			return
@@ -3348,6 +3555,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if grid is None:
 			return
 		self._speakCell(grid, self._row, self._col)
+
+	@script(description="切换整行朗读（2/8换行读整行或只读行名）", category=CATEGORY)
+	@_guard
+	def script_gridToggleWholeRow(self, gesture):
+		self._readWholeRow = not getattr(self, "_readWholeRow", True)
+		try:
+			config.conf["liuTools"]["readWholeRow"] = self._readWholeRow
+		except Exception:
+			pass
+		ui.message("整行朗读开" if self._readWholeRow else "整行朗读关")
 
 	@script(description="单击当前元素", category=CATEGORY)
 	@_guard
