@@ -92,7 +92,7 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.7"
+ADDON_VERSION = "1.7.1"
 _PAGE_CLASS_RE = re.compile(r"\[(.*?)[-\]]")
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
@@ -1139,7 +1139,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 						best = (total, lines)
 						bestPanes = paneCount
 					if (
-						total >= 900
+						total >= 700
 						and prevPaneCount is not None
 						and paneCount == prevPaneCount
 						and self._regionPresent(lines, region)
@@ -2199,7 +2199,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				total = sum(len(s) for _y, s in selected)
 				if best is None or total > best[0]:
 					best = (total, selected)
-				if total >= 60:
+				if total >= 30:
 					break
 			if attempt < 3:
 				time.sleep(0.3)
