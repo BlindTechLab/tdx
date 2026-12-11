@@ -92,7 +92,7 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.7.5"
+ADDON_VERSION = "1.7.6"
 _PAGE_CLASS_RE = re.compile(r"\[(.*?)[-\]]")
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
@@ -3187,7 +3187,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._lastPoint = (cell.x, cell.y)
 			self._colX = cell.x
 			if cell.text:
-				speak = cell.text
+				# 无数据格是“--”，合成器读不出声（1.8.1 走列
+				# 诊断实锤：市盈率横杠行一片静默），读作“无”
+				speak = (
+					"无"
+					if cell.text.strip() in ("--", "—", "–", "-")
+					else cell.text
+				)
 				# 列标题（1.7.3 起 4/6，1.7.4 起 9/3 不读标题，用户定）：按列
 				# 浏览有效，先读内容、再读该列标题；抓不到表头
 				# 或标题与内容相同则只读内容
@@ -3208,18 +3214,70 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 						# 百分号可能被抓成独立一格占了本列（1.7.4
 						# 真机：只读数值没读标题），标题去百分号后
 						# 为空时向左邻列找标题文字
-						_title = hcell.text.replace("%", "").strip()
+						_title = (
+							hcell.text.replace("%", "")
+							.replace("[", "")
+							.replace("]", "")
+							.replace("(", "")
+							.replace(")", "")
+							.strip()
+						)
+						# 市盈[动] 这类表头可能被抓成“市盈”加“[动]”
+						# 两格，本列只剩“动”（1.7.5 真机反馈没读
+						# 市盈率）：标题只剩一字时拼上左邻列
+						# 实测本列是“市盈”、右邻是“[动]”，标题
+						# 缺“动”字：右邻带方括号就拼上（1.7.7）
+						_rc = grid.cell(grid.headerRowIdx, col + 1)
+						if _rc is not None and "[" in _rc.text:
+							_t = (
+								_rc.text.replace("%", "")
+								.replace("[", "")
+								.replace("]", "")
+								.strip()
+							)
+							if _t and len(_t) <= 2 and _t not in _title:
+								_title = _title + _t
+						if len(_title) == 1:
+							_nc = grid.cell(grid.headerRowIdx, col - 1)
+							if _nc is not None:
+								_t = (
+									_nc.text.replace("%", "")
+									.replace("[", "")
+									.replace("]", "")
+									.strip()
+								)
+								if _t and not _looksNumeric(_t):
+									_title = _t + _title
 						if not _title:
 							for _dc in (-1, 1, -2, 2):
 								_nc = grid.cell(grid.headerRowIdx, col + _dc)
 								if _nc is not None:
-									_t = _nc.text.replace("%", "").strip()
+									_t = _nc.text.replace("%", "").replace("[", "").replace("]", "").replace("(", "").replace(")", "").strip()
 									if _t and not _looksNumeric(_t):
 										_title = _t
 										break
+						# 市盈(动) 被抓成 市盈/(/动/) 四格，值列
+						# 落在“(”格（1.7.8 诊断实锤）：标题取左邻
+						# 市盈后，再拼右邻单字“动”
+						_rc = grid.cell(grid.headerRowIdx, col + 1)
+						if _title and _rc is not None:
+							_t = _rc.text.strip()
+							if len(_t) == 1 and _t not in _title and not _looksNumeric(_t):
+								_title = _title + _t
+						# 数值右对齐时可能落进“动”格，标题只剩
+						# 单字（1.7.9 真机：只读一个动）：向左找
+						# 两字以上表头拼在前面，如市盈+动
+						if len(_title) == 1:
+							for _dc in (-1, -2, -3):
+								_nc = grid.cell(grid.headerRowIdx, col + _dc)
+								if _nc is not None:
+									_t = _nc.text.strip().strip("()（）[]%")
+									if len(_t) >= 2 and not _looksNumeric(_t):
+										_title = _t + _title
+										break
 						if _title:
 							speak = "%s，%s" % (
-								cell.text.strip().rstrip("%"),
+								speak.strip().rstrip("%"),
 								_title,
 							)
 				log.debug("liuTools: 读[%d,%d]=%r" % (row, col, speak))
