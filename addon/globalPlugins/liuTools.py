@@ -92,7 +92,7 @@ LONG_PRESS_MS = 600
 #: 按键动作提示音：频率（Hz）与时长（毫秒）
 ACTION_BEEP_HZ = 600
 ACTION_BEEP_MS = 40
-ADDON_VERSION = "1.7.1"
+ADDON_VERSION = "1.7.5"
 _PAGE_CLASS_RE = re.compile(r"\[(.*?)[-\]]")
 #: 分析图区域直读键：NVDA+Shift+小键盘1..9，依次为顶部数据、
 #: 主图、副图一、副图二、副图三、副图四、当日开高低收数据行、
@@ -256,7 +256,13 @@ def _guard(func):
 			)
 		)
 		if func.__name__ not in ("script_toggleWatch", "script_watchOverview"):
-			_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+			# 音效开关（1.7.2，用户定 NVDA+W 切换）：只管小键盘
+			# 按键的提示音；NVDA+Z 不是小键盘，不受开关影响；
+			# 长按的 1200Hz 长音走 _beep 直发，同样不受影响
+			if func.__name__ == "script_toggleGridMode" or getattr(
+				self, "_keySound", True
+			):
+				_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
 		try:
 			return func(self, gesture)
 		except Exception:
@@ -333,9 +339,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		try:
 			config.conf.spec["liuTools"] = {
 				"readWholeRow": "boolean(default=True)",
+				"keySound": "boolean(default=True)",
 				"regionSet": "string(default='stock')",
 			}
 			self._readWholeRow = bool(config.conf["liuTools"]["readWholeRow"])
+			self._keySound = bool(config.conf["liuTools"]["keySound"])
 			self._regionSet = (
 				"index"
 				if config.conf["liuTools"]["regionSet"] == "index"
@@ -343,6 +351,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			)
 		except Exception:
 			self._readWholeRow = True
+			self._keySound = True
 			self._regionSet = "stock"
 		self._mode = False
 		self._row = 0
@@ -1816,7 +1825,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._rgKeyLastEnd = time.time()
 
 	def _readChartRegionInner(self, region, label):
-		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._actionBeep()
 		try:
 			slot = REGION_TO_SLOT.get(region)
 			# 选键进行中（刚画好区域）：这次按键就是选槽位
@@ -1941,7 +1950,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		gestures=["kb:alt+numpadPlus"],
 	)
 	def script_toggleRegionSet(self, gesture):
-		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._actionBeep()
 		self._regionSet = (
 			"index" if getattr(self, "_regionSet", "stock") == "stock" else "stock"
 		)
@@ -2355,7 +2364,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		gestures=["kb:NVDA+shift+numpadDivide"],
 	)
 	def script_markRegionStart(self, gesture):
-		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._actionBeep()
 		try:
 			# 选键进行中按设起点 = 取消这次画区域
 			if self._pendingRegion is not None:
@@ -2399,7 +2408,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		gestures=["kb:NVDA+shift+numpadMultiply"],
 	)
 	def script_markRegionEnd(self, gesture):
-		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._actionBeep()
 		try:
 			# 选键进行中再按设终点 = 重播选键提示
 			if self._pendingRegion is not None:
@@ -2529,7 +2538,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _executeRegionOverview(self):
 		"""区域加号键单击：删除状态中＝取消删除；否则朗读区域综述。"""
 		self._rgPending = None
-		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._actionBeep()
 		try:
 			# 选键待完成时单击：只提示完成选键，不动其他状态
 			if self._pendingRegion is not None:
@@ -3165,7 +3174,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	# ------------------------------------------------------------------
 	# 朗读与位置辅助
 	# ------------------------------------------------------------------
-	def _speakCell(self, grid, row, col, interrupt=True):
+	def _speakCell(self, grid, row, col, interrupt=True, withTitle=False):
 		cell = grid.cell(row, col)
 		self._rowKey = grid.rowSignature(row)
 		_rowCells = grid.rows[row] if 0 <= row < len(grid.rows) else {}
@@ -3178,10 +3187,45 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._lastPoint = (cell.x, cell.y)
 			self._colX = cell.x
 			if cell.text:
-				log.debug("liuTools: 读[%d,%d]=%r" % (row, col, cell.text))
+				speak = cell.text
+				# 列标题（1.7.3 起 4/6，1.7.4 起 9/3 不读标题，用户定）：按列
+				# 浏览有效，先读内容、再读该列标题；抓不到表头
+				# 或标题与内容相同则只读内容
+				_htexts = (
+					[c.text for c in grid.rows[grid.headerRowIdx].values()]
+					if withTitle and grid.headerRowIdx is not None
+					else []
+				)
+				if withTitle and ("名称" in _htexts or "代码" in _htexts):
+					hcell = grid.cell(grid.headerRowIdx, col)
+					if (
+						hcell is not None
+						and hcell.text
+						and hcell.text.strip() != cell.text.strip()
+					):
+						# 百分号不读（1.7.4，用户定）：涨幅%、换手%
+						# 读作“-1.64，涨幅”“3.39，换手”。表头里
+						# 百分号可能被抓成独立一格占了本列（1.7.4
+						# 真机：只读数值没读标题），标题去百分号后
+						# 为空时向左邻列找标题文字
+						_title = hcell.text.replace("%", "").strip()
+						if not _title:
+							for _dc in (-1, 1, -2, 2):
+								_nc = grid.cell(grid.headerRowIdx, col + _dc)
+								if _nc is not None:
+									_t = _nc.text.replace("%", "").strip()
+									if _t and not _looksNumeric(_t):
+										_title = _t
+										break
+						if _title:
+							speak = "%s，%s" % (
+								cell.text.strip().rstrip("%"),
+								_title,
+							)
+				log.debug("liuTools: 读[%d,%d]=%r" % (row, col, speak))
 				if interrupt:
 					_cancelSpeechSafe()
-				ui.message(cell.text)
+				ui.message(speak)
 		else:
 			self._lastPoint = None
 
@@ -3511,14 +3555,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		)
 		if cells and i > 0:
 			self._col = self._colOfCell(grid, self._row, cells[i - 1])
-			self._speakCell(grid, self._row, self._col)
+			self._speakCell(grid, self._row, self._col, withTitle=True)
 			return
 		if self._row > 0:
 			self._row -= 1
 			self._col = self._lastCol(grid, self._row)
-			self._speakCell(grid, self._row, self._col)
+			self._speakCell(grid, self._row, self._col, withTitle=True)
 			return
-		self._speakCell(grid, self._row, self._col)
+		self._speakCell(grid, self._row, self._col, withTitle=True)
 
 	@script(description="本行后一个元素", category=CATEGORY)
 	@_guard
@@ -3538,7 +3582,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		)
 		if cells and 0 <= i < len(cells) - 1:
 			self._col = self._colOfCell(grid, self._row, cells[i + 1])
-			self._speakCell(grid, self._row, self._col)
+			self._speakCell(grid, self._row, self._col, withTitle=True)
 			return
 		if self._row < len(grid.rows) - 1:
 			self._row += 1
@@ -3546,7 +3590,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._speakRowName(grid, self._row)
 			return
 		# 已在最后一行：停在原地重读当前格（0.1.28 起不再滚屏）
-		self._speakCell(grid, self._row, self._col)
+		self._speakCell(grid, self._row, self._col, withTitle=True)
 
 	@script(description="朗读当前元素", category=CATEGORY)
 	@_guard
@@ -3565,6 +3609,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		except Exception:
 			pass
 		ui.message("整行朗读开" if self._readWholeRow else "整行朗读关")
+
+	def _actionBeep(self):
+		"""小键盘按键提示音，受音效开关（NVDA+W）控制。"""
+		if getattr(self, "_keySound", True):
+			_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+
+	@script(
+		description="切换小键盘按键音效（长按音效不受影响）",
+		category=CATEGORY,
+		gestures=["kb:NVDA+w"],
+	)
+	def script_toggleKeySound(self, gesture):
+		self._keySound = not getattr(self, "_keySound", True)
+		try:
+			config.conf["liuTools"]["keySound"] = self._keySound
+		except Exception:
+			pass
+		log.info("liuTools: 小键盘音效%s" % ("开" if self._keySound else "关"))
+		ui.message("音效开" if self._keySound else "音效关")
 
 	@script(description="单击当前元素", category=CATEGORY)
 	@_guard
@@ -3819,7 +3882,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._ovPending = None
 		if not self._mode:
 			return
-		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._actionBeep()
 		if not self._watch:
 			_cancelSpeechSafe()
 			ui.message("目前没有监视点")
@@ -3844,7 +3907,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"""
 		if not self._mode:
 			return
-		_beep(ACTION_BEEP_HZ, ACTION_BEEP_MS)
+		self._actionBeep()
 		grid = self._freshGrid()
 		if grid is None:
 			return
